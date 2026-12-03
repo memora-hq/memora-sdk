@@ -1,6 +1,6 @@
 {
   "name": "@memora-hq/memora-verifier",
-  "version": "0.1.0",
+  "version": "0.2.0-rc.1",
   "private": false,
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -27,7 +27,7 @@
   "engines": {
     "node": ">=18"
   },
-  "description": "Offline verification of Memora local evidence: .memora bundles and on-disk session stores. No network calls, no native/OS-specific dependencies.",
+  "description": "Offline verification of Memora evidence: hosted evidence exports, .memora bundles and on-disk session stores. No network calls, no native/OS-specific dependencies.",
   "license": "Apache-2.0",
   "sideEffects": false,
   "repository": {

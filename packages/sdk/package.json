@@ -1,6 +1,6 @@
 {
   "name": "@memora-hq/memora-core",
-  "version": "0.3.0-rc.1",
+  "version": "0.3.0-rc.2",
   "description": "Memora SDK: verifiable agent provenance via gateway (baseUrl + apiKey). Write, query, read, verify.",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
