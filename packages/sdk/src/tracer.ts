@@ -66,6 +66,13 @@ export interface MemoraConfig {
    */
   agentSigner?: AgentEventSigner;
   /**
+   * Called when an event recorded in the background fails to reach Memora.
+   * Receives the run id, event type and error, never the event's data.
+   * Defaults to logging those to console.error. Failures are also returned by
+   * flush().
+   */
+  onRecordingError?: (failure: RecordingFailure) => void;
+  /**
    * @deprecated Integrity mode is configured per agent in the Memora console
    * (workspace_agents.integrity_mode). This field is ignored.
    */
@@ -95,18 +102,63 @@ export interface EventReceipt {
  * Call `trace.event()` to record provenance events within a run.
  * Parent event IDs are chained automatically — no manual tracking needed.
  */
+/** An event queued for recording. Returned at once; the agent does not wait. */
+export interface PendingEvent {
+  /** Event type label. */
+  readonly type: string;
+  /**
+   * Resolves once Memora has accepted the event; rejects if recording failed.
+   * Optional to observe: failures are also reported to onRecordingError and
+   * by flush().
+   */
+  readonly receipt: Promise<EventReceipt>;
+}
+
+export interface EventOptions {
+  /**
+   * Wait until Memora has accepted the event before continuing, and throw if
+   * it is rejected. Use when an event must be on record before the next action.
+   */
+  wait?: boolean;
+}
+
+export interface TraceOptions {
+  /** Resolve only once every event of the run has been recorded. */
+  wait?: boolean;
+}
+
+export interface RecordingFailure {
+  runId: string;
+  type: string;
+  error: Error;
+}
+
+export interface FlushResult {
+  /** Events recorded since the previous flush(). */
+  recorded: number;
+  /** Background events that failed since the previous flush(). */
+  failed: RecordingFailure[];
+}
+
 export interface TraceContext {
   /** The unique execution run identifier (maps to mission_id). */
   readonly runId: string;
   /**
-   * Record a signed provenance event.
+   * Record a signed provenance event. By default the event is queued and
+   * recorded in the background, in order and linked to the run's previous
+   * event, so the agent never waits for the network.
    *
    * @param type  Event type label (e.g. "input_received", "decision_made")
    * @param data  Arbitrary serialisable context for this event
-   * @returns     Receipt with event_id and payload_hash
-   * @throws      If the indexer write fails (add .catch() to make it non-blocking)
    */
-  event(type: string, data?: Record<string, unknown>): Promise<EventReceipt>;
+  event(type: string, data?: Record<string, unknown>, options?: { wait?: false }): Promise<PendingEvent>;
+  /** Wait for Memora to accept the event; returns its receipt, throws on failure. */
+  event(type: string, data: Record<string, unknown> | undefined, options: { wait: true }): Promise<EventReceipt>;
+}
+
+/** Trace context with the best-effort lifecycle events wrap() and tool() emit. */
+interface InternalTraceContext extends TraceContext {
+  lifecycle(type: string, data: Record<string, unknown>): void;
 }
 
 // ─── Execution receipts (Memora Receipts) ────────────────────────────────────
@@ -200,6 +252,10 @@ function warnDeprecatedConfigFields(config: MemoraConfig): void {
 export class Memora {
   private readonly _client: MemoraClient;
   private readonly config: MemoraConfig;
+  /** Background writes still in flight, across all runs. */
+  private readonly inFlight = new Set<Promise<void>>();
+  private recordedSinceFlush = 0;
+  private failedSinceFlush: RecordingFailure[] = [];
 
   constructor(config: MemoraConfig) {
     if (!config.agentId?.trim()) throw new Error("MemoraConfig.agentId is required");
@@ -286,52 +342,100 @@ export class Memora {
    * });
    * // Replay: memora replay verify --memory <event_id>
    */
-  async trace<T>(runId: string, fn: (ctx: TraceContext) => Promise<T>): Promise<T> {
+  async trace<T>(runId: string, fn: (ctx: TraceContext) => Promise<T>, options: TraceOptions = {}): Promise<T> {
     const startedAt = Date.now();
-    let lastEventId: string | undefined;
+    // Resolves to the id of the run's last recorded event: each write waits for
+    // the previous one (to link to it), never the agent.
+    let lastRecorded: Promise<string | undefined> = Promise.resolve(undefined);
+    const runWrites: Promise<void>[] = [];
 
-    const emit = async (type: string, data?: Record<string, unknown>): Promise<EventReceipt> => {
-      const receipt = await this._client.write({
+    const enqueue = (type: string, data: Record<string, unknown>, report: boolean): Promise<EventReceipt> => {
+      const previous = lastRecorded;
+      const receipt = previous.then(async (parentId) => receiptFromWrite(await this._client.write({
         agentId: this.config.agentId,
         contentType: "application/json",
-        content: data ?? {},
+        content: data,
         lineage: {
           event_type: type,
           mission_id: runId,
-          parent_ids: lastEventId ? [lastEventId] : [],
+          parent_ids: parentId ? [parentId] : [],
           actor_type: "agent",
           actor_id: this.config.agentId,
         },
-      });
-      lastEventId = receipt.memory_id;
-      return receiptFromWrite(receipt);
+      })));
+      // A failed event is skipped in the chain: the next links to the last recorded one.
+      lastRecorded = receipt.then((r) => r.event_id, () => previous);
+      const tracked = receipt.then(
+        () => { this.recordedSinceFlush++; },
+        (err: unknown) => {
+          if (!report) return;
+          const failure: RecordingFailure = { runId, type, error: err instanceof Error ? err : new Error(String(err)) };
+          this.failedSinceFlush.push(failure);
+          this.reportFailure(failure);
+        },
+      );
+      this.inFlight.add(tracked);
+      void tracked.finally(() => this.inFlight.delete(tracked));
+      runWrites.push(tracked);
+      receipt.catch(() => undefined); // observing it is optional
+      return receipt;
     };
 
-    const ctx: TraceContext = {
+    const ctx: InternalTraceContext = {
       runId,
-      event: emit,
+      event: (async (type: string, data?: Record<string, unknown>, eventOptions?: EventOptions) => {
+        if (eventOptions?.wait) {
+          // The caller sees the outcome, so it is not reported again.
+          return enqueue(type, data ?? {}, false);
+        }
+        return { type, receipt: enqueue(type, data ?? {}, true) } satisfies PendingEvent;
+      }) as TraceContext["event"],
+      lifecycle: (type, data) => { enqueue(type, data, false); },
     };
 
-    // Bookend: run_started (best-effort — never blocks user function)
-    await emit("run_started", { run_id: runId }).catch(() => {});
-
+    // Lifecycle events are best-effort, as they always were.
+    ctx.lifecycle("run_started", { run_id: runId });
     try {
       const result = await fn(ctx);
-      // Bookend: run_completed (best-effort)
-      await emit("run_completed", {
-        run_id: runId,
-        duration_ms: Date.now() - startedAt,
-      }).catch(() => {});
+      ctx.lifecycle("run_completed", { run_id: runId, duration_ms: Date.now() - startedAt });
+      if (options.wait) await Promise.all(runWrites);
       return result;
     } catch (err) {
-      // Bookend: run_failed — record then rethrow; never mask original error
-      await emit("run_failed", {
+      // Record then rethrow; never mask the original error.
+      ctx.lifecycle("run_failed", {
         run_id: runId,
         error: err instanceof Error ? err.message : String(err),
         duration_ms: Date.now() - startedAt,
-      }).catch(() => {});
+      });
+      if (options.wait) await Promise.all(runWrites);
       throw err;
     }
+  }
+
+  /**
+   * Wait for every event still being recorded in the background. Call before
+   * a short-lived process exits or a serverless handler returns.
+   *
+   * @returns Events recorded and background failures since the last flush().
+   */
+  async flush(): Promise<FlushResult> {
+    while (this.inFlight.size > 0) {
+      await Promise.all([...this.inFlight]);
+    }
+    const result = { recorded: this.recordedSinceFlush, failed: this.failedSinceFlush };
+    this.recordedSinceFlush = 0;
+    this.failedSinceFlush = [];
+    return result;
+  }
+
+  private reportFailure(failure: RecordingFailure): void {
+    if (this.config.onRecordingError) {
+      try { this.config.onRecordingError(failure); } catch { /* a reporting hook must not break recording */ }
+      return;
+    }
+    console.error(
+      `[memora] failed to record event "${failure.type}" in run ${failure.runId}: ${failure.error.message}`,
+    );
   }
 
   /**
@@ -354,21 +458,21 @@ export class Memora {
     return async (...args: TArgs): Promise<TReturn> => {
       const runId = generateRunId(name);
       return this.trace(runId, async (trace) => {
-        // Best-effort: workflow events should not fail user's function
-        await trace.event("workflow_started", {
+        // Lifecycle events are best-effort and never hold up the function.
+        (trace as InternalTraceContext).lifecycle("workflow_started", {
           workflow: name,
           arg_count: args.length,
-        }).catch(() => {});
+        });
 
         try {
           const result = await fn(...args);
-          await trace.event("workflow_completed", { workflow: name }).catch(() => {});
+          (trace as InternalTraceContext).lifecycle("workflow_completed", { workflow: name });
           return result;
         } catch (err) {
-          await trace.event("workflow_failed", {
+          (trace as InternalTraceContext).lifecycle("workflow_failed", {
             workflow: name,
             error: err instanceof Error ? err.message : String(err),
-          }).catch(() => {});
+          });
           throw err;
         }
       });
@@ -398,25 +502,25 @@ export class Memora {
       return this.trace(runId, async (trace) => {
         const startedAt = Date.now();
 
-        await trace.event("tool_called", {
+        (trace as InternalTraceContext).lifecycle("tool_called", {
           tool: name,
           input_hash: hashData(input),
-        }).catch(() => {});
+        });
 
         try {
           const output = await fn(input);
-          await trace.event("tool_result", {
+          (trace as InternalTraceContext).lifecycle("tool_result", {
             tool: name,
             output_hash: hashData(output),
             duration_ms: Date.now() - startedAt,
-          }).catch(() => {});
+          });
           return output;
         } catch (err) {
-          await trace.event("tool_failed", {
+          (trace as InternalTraceContext).lifecycle("tool_failed", {
             tool: name,
             error: err instanceof Error ? err.message : String(err),
             duration_ms: Date.now() - startedAt,
-          }).catch(() => {});
+          });
           throw err;
         }
       });

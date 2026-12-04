@@ -103,6 +103,7 @@ describe("Memora.trace()", () => {
 
   it("emits run_started as the first event", async () => {
     await memora.trace("my-run", async () => {});
+    await memora.flush(); // events are recorded in the background
     expect(calls[0].eventType).toBe("run_started");
     expect(calls[0].missionId).toBe("my-run");
     expect(calls[0].parentIds).toHaveLength(0);
@@ -110,6 +111,7 @@ describe("Memora.trace()", () => {
 
   it("emits run_completed as the last event on success", async () => {
     await memora.trace("my-run", async () => {});
+    await memora.flush(); // events are recorded in the background
     const last = calls[calls.length - 1];
     expect(last.eventType).toBe("run_completed");
   });
@@ -123,6 +125,7 @@ describe("Memora.trace()", () => {
       })
     ).rejects.toThrow("business logic failure");
 
+    await memora.flush(); // events are recorded in the background
     const types = calls.map((c) => c.eventType);
     expect(types).toContain("run_failed");
     expect(types).not.toContain("run_completed");
@@ -135,6 +138,7 @@ describe("Memora.trace()", () => {
       })
     ).rejects.toThrow();
 
+    await memora.flush(); // events are recorded in the background
     const failedEvent = calls.find((c) => c.eventType === "run_failed");
     expect(failedEvent?.content?.error).toBe("specific message");
   });
@@ -146,6 +150,7 @@ describe("Memora.trace()", () => {
     });
 
     // Expected: run_started → step_one → step_two → run_completed
+    await memora.flush(); // events are recorded in the background
     const [runStart, stepOne, stepTwo, runComplete] = calls;
 
     expect(runStart.eventType).toBe("run_started");
@@ -166,16 +171,17 @@ describe("Memora.trace()", () => {
       await trace.event("my_event", { key: "value" });
     });
 
+    await memora.flush(); // events are recorded in the background
     const myEvent = calls.find((c) => c.eventType === "my_event");
     expect(myEvent).toBeDefined();
     expect(myEvent!.missionId).toBe("custom-run");
     expect(myEvent!.content).toMatchObject({ key: "value" });
   });
 
-  it("trace.event returns an EventReceipt with event_id and payload_hash", async () => {
+  it("trace.event with { wait: true } returns an EventReceipt with event_id and payload_hash", async () => {
     let receipt: Record<string, unknown> | undefined;
     await memora.trace("receipt-run", async (trace) => {
-      receipt = (await trace.event("my_event", {})) as unknown as Record<string, unknown>;
+      receipt = (await trace.event("my_event", {}, { wait: true })) as unknown as Record<string, unknown>;
     });
     expect(receipt?.event_id).toBeDefined();
     expect(receipt?.payload_hash).toBeDefined();
@@ -213,6 +219,7 @@ describe("Memora.wrap()", () => {
   it("records workflow_started event", async () => {
     const wrapped = memora.wrap("my-workflow", async () => "done");
     await wrapped();
+    await memora.flush(); // events are recorded in the background
     const types = calls.map((c) => c.eventType);
     expect(types).toContain("workflow_started");
   });
@@ -220,6 +227,7 @@ describe("Memora.wrap()", () => {
   it("records workflow_completed event on success", async () => {
     const wrapped = memora.wrap("my-workflow", async () => "done");
     await wrapped();
+    await memora.flush(); // events are recorded in the background
     const types = calls.map((c) => c.eventType);
     expect(types).toContain("workflow_completed");
     expect(types).not.toContain("workflow_failed");
@@ -232,6 +240,7 @@ describe("Memora.wrap()", () => {
 
     await expect(wrapped()).rejects.toThrow("workflow error");
 
+    await memora.flush(); // events are recorded in the background
     const types = calls.map((c) => c.eventType);
     expect(types).toContain("workflow_failed");
     expect(types).not.toContain("workflow_completed");
@@ -241,6 +250,7 @@ describe("Memora.wrap()", () => {
     const wrapped = memora.wrap("err-wf", async () => { throw new Error("boom"); });
     await expect(wrapped()).rejects.toThrow();
 
+    await memora.flush(); // events are recorded in the background
     const failEvent = calls.find((c) => c.eventType === "workflow_failed");
     expect(failEvent?.content?.error).toBe("boom");
   });
@@ -261,6 +271,7 @@ describe("Memora.wrap()", () => {
     const wrapped = memora.wrap("named-wf", async (_a: number, _b: string) => {});
     await wrapped(1, "x");
 
+    await memora.flush(); // events are recorded in the background
     const startEvent = calls.find((c) => c.eventType === "workflow_started");
     expect(startEvent?.content?.workflow).toBe("named-wf");
     expect(startEvent?.content?.arg_count).toBe(2);
@@ -271,6 +282,7 @@ describe("Memora.wrap()", () => {
     await wrapped();
     await wrapped();
 
+    await memora.flush(); // events are recorded in the background
     const runIds = calls
       .filter((c) => c.eventType === "run_started")
       .map((c) => c.missionId);
@@ -302,6 +314,7 @@ describe("Memora.tool()", () => {
   it("records tool_called event", async () => {
     const tool = memora.tool("my-tool", async () => "ok");
     await tool({});
+    await memora.flush(); // events are recorded in the background
     const types = calls.map((c) => c.eventType);
     expect(types).toContain("tool_called");
   });
@@ -309,6 +322,7 @@ describe("Memora.tool()", () => {
   it("records tool_result event on success", async () => {
     const tool = memora.tool("my-tool", async () => "ok");
     await tool({});
+    await memora.flush(); // events are recorded in the background
     const types = calls.map((c) => c.eventType);
     expect(types).toContain("tool_result");
     expect(types).not.toContain("tool_failed");
@@ -320,6 +334,7 @@ describe("Memora.tool()", () => {
     });
     await expect(tool({})).rejects.toThrow("tool error");
 
+    await memora.flush(); // events are recorded in the background
     const types = calls.map((c) => c.eventType);
     expect(types).toContain("tool_failed");
     expect(types).not.toContain("tool_result");
@@ -329,6 +344,7 @@ describe("Memora.tool()", () => {
     const tool = memora.tool("hash-tool", async () => "ok");
     await tool({ value: 42 });
 
+    await memora.flush(); // events are recorded in the background
     const calledEvent = calls.find((c) => c.eventType === "tool_called");
     expect(typeof calledEvent?.content?.input_hash).toBe("string");
     expect(calledEvent?.content?.input_hash).not.toBe("");
@@ -338,6 +354,7 @@ describe("Memora.tool()", () => {
     const tool = memora.tool("hash-tool", async () => ({ result: 42 }));
     await tool({});
 
+    await memora.flush(); // events are recorded in the background
     const resultEvent = calls.find((c) => c.eventType === "tool_result");
     expect(typeof resultEvent?.content?.output_hash).toBe("string");
     expect(resultEvent?.content?.output_hash).not.toBe("");
@@ -347,6 +364,7 @@ describe("Memora.tool()", () => {
     const tool = memora.tool("timed", async () => "fast");
     await tool({});
 
+    await memora.flush(); // events are recorded in the background
     const resultEvent = calls.find((c) => c.eventType === "tool_result");
     expect(typeof resultEvent?.content?.duration_ms).toBe("number");
     expect(resultEvent!.content!.duration_ms as number).toBeGreaterThanOrEqual(0);
@@ -356,6 +374,7 @@ describe("Memora.tool()", () => {
     const tool = memora.tool("named-tool", async () => "ok");
     await tool({});
 
+    await memora.flush(); // events are recorded in the background
     const calledEvent = calls.find((c) => c.eventType === "tool_called");
     expect(calledEvent?.content?.tool).toBe("named-tool");
   });
@@ -378,6 +397,7 @@ describe("Memora.tool()", () => {
     const tool = memora.tool("hash-check", async (x: number) => x);
     await tool(1);
     await tool(2);
+    await memora.flush(); // events are recorded in the background
 
     expect(hashes[0]).not.toBe(hashes[1]);
   });
@@ -386,6 +406,7 @@ describe("Memora.tool()", () => {
     await memora.tool("chain-tool", async () => "ok")({});
 
     // run_started → tool_called → tool_result → run_completed
+    await memora.flush(); // events are recorded in the background
     const [runStart, toolCalled, toolResult] = calls;
     expect(runStart.eventType).toBe("run_started");
     expect(toolCalled.eventType).toBe("tool_called");
