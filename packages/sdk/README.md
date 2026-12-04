@@ -40,6 +40,26 @@ const result = await memora.trace("my-run", async (trace) => {
   await trace.event("task_completed", { status: "success" });
   return output;
 });
+
+await memora.flush(); // before a script exits or a serverless handler returns
+```
+
+### Recording never slows your agent
+
+Events are recorded in the background. `trace.event()` returns immediately, and `trace()`, `wrap()` and `tool()` return as soon as your function does. Events are still sent in order, each linked to the run's previous event.
+
+- **`await memora.flush()`** waits for everything still being recorded and returns `{ recorded, failed }`. Node keeps running until in-flight requests finish, but call `flush()` before `process.exit()`, in serverless handlers, and in tests.
+- **Failures** are reported to `onRecordingError` (by default logged with the run id and event type, never the event's data) and returned by `flush()`.
+- **To wait for one event**, for example when it must be on record before the next action, pass `{ wait: true }`: `const receipt = await trace.event("approved", data, { wait: true })`. It returns the receipt and throws if recording fails.
+- **To wait for a whole run**, pass `{ wait: true }` to `trace()`.
+- `trace.event()` returns a `PendingEvent` whose `receipt` promise resolves once the event is recorded.
+- `memora.receipt()` waits, because it returns the receipt.
+
+```typescript
+const memora = new Memora({
+  agentId, apiKey,
+  onRecordingError: ({ runId, type, error }) => metrics.increment("memora.record_failed", { type }),
+});
 ```
 
 ---
@@ -126,6 +146,7 @@ Add the processor to your OpenTelemetry tracer provider. Attributes are excluded
 | `memora.trace(runId, fn)` | Wrap any function in a traced run. Explicit event granularity via `trace.event()`. |
 | `memora.wrap(name, fn)`   | Drop-in wrapper. Records start/complete/failed automatically.                      |
 | `memora.tool(name, fn)`   | Tool call wrapper. Records input hash, output hash, duration.                      |
+| `memora.flush()`          | Wait for events still being recorded; returns `{ recorded, failed }`.              |
 
 
 ---
