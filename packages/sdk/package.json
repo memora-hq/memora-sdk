@@ -1,6 +1,6 @@
 {
   "name": "@memora-hq/memora-core",
-  "version": "0.3.0-rc.2",
+  "version": "0.3.0-rc.3",
   "description": "Memora SDK: verifiable agent provenance via gateway (baseUrl + apiKey). Write, query, read, verify.",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -29,15 +29,15 @@
     "prepublishOnly": "pnpm run build:release"
   },
   "dependencies": {
-    "@memora-hq/memora-protocol": "0.1.0-rc.3",
-    "ethers": "^6.10.0"
+    "@memora-hq/memora-protocol": "0.1.0-rc.4"
   },
   "devDependencies": {
     "@opentelemetry/api": "^1.9.1",
     "@opentelemetry/sdk-trace-base": "^2.9.0",
     "tsup": "^8.0.0",
     "typescript": "^5.3.0",
-    "vitest": "^1.2.0"
+    "vitest": "^1.2.0",
+    "ethers": "^6.10.0"
   },
   "peerDependencies": {
     "@opentelemetry/api": "^1.9.0",

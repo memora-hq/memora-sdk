@@ -12,7 +12,8 @@ import { config as loadEnv } from "dotenv";
 loadEnv({ path: path.resolve(process.cwd(), "../../.env") });
 
 import { MemoraClient } from "@memora-hq/memora-core";
-import { ethers } from "ethers";
+import type { Contract, JsonRpcProvider } from "ethers";
+import { addressFromPrivateKey, signPersonalMessage } from "@memora-hq/memora-protocol";
 import {
   verifyEventEnvelope,
   recoverEnvelopeSigner,
@@ -196,13 +197,27 @@ const REGISTRY_VIEW_ABI = [
   "function getMemory(bytes32 memoryId) view returns (bytes32 agentId, string cid, bytes32 payloadHash, bytes32 taskId, address writer, uint256 createdAt, bytes32 eventDigest, address operatorSigner, address agentSigner, bytes32 agentCommitDigest, bytes32 teeQuoteHash)",
 ];
 
+// The legacy on-chain replay checks (only when HEDERA_EVM_RPC_URL and
+// MEMORA_REGISTRY_CONTRACT_ID are set) are the CLI's only use of ethers. It is
+// loaded on demand, so installing the CLI does not pull in 16 MB for them.
+type Ethers = typeof import("ethers");
+async function loadEthers(): Promise<Ethers> {
+  try {
+    return await import("ethers");
+  } catch {
+    throw new Error("On-chain replay checks need the ethers package: npm install ethers");
+  }
+}
+
 // Phase TEE+5: commit path detection via transaction receipt event topics.
-const COMMIT_PATH_TOPICS = {
-  TEE:      ethers.id("MemoryCommittedV4(bytes32,bytes32,bytes32,string,bytes32,address,uint256,bytes32,address,bytes32,address,bytes32)"),
-  VERIFIED: ethers.id("MemoryCommittedV3(bytes32,bytes32,bytes32,string,bytes32,address,uint256,bytes32,address,bytes32,address)"),
-  ATTESTED: ethers.id("MemoryCommittedV2(bytes32,bytes32,bytes32,string,bytes32,address,uint256,bytes32,address,address)"),
-  LEGACY:   ethers.id("MemoryCommitted(bytes32,bytes32,bytes32,string,bytes32,address,uint256)"),
-} as const;
+function commitPathTopics(ethers: Ethers) {
+  return {
+    TEE:      ethers.id("MemoryCommittedV4(bytes32,bytes32,bytes32,string,bytes32,address,uint256,bytes32,address,bytes32,address,bytes32)"),
+    VERIFIED: ethers.id("MemoryCommittedV3(bytes32,bytes32,bytes32,string,bytes32,address,uint256,bytes32,address,bytes32,address)"),
+    ATTESTED: ethers.id("MemoryCommittedV2(bytes32,bytes32,bytes32,string,bytes32,address,uint256,bytes32,address,address)"),
+    LEGACY:   ethers.id("MemoryCommitted(bytes32,bytes32,bytes32,string,bytes32,address,uint256)"),
+  } as const;
+}
 
 type CommitPath = "TEE" | "VERIFIED" | "ATTESTED" | "LEGACY" | "UNKNOWN";
 
@@ -262,8 +277,12 @@ async function cmdRead(memoryId: string) {
     console.error("PRIVATE_KEY env required for read (to sign challenge)");
     process.exit(1);
   }
-  const wallet = new ethers.Wallet(PRIVATE_KEY);
-  const payload = await client.read(memoryId, (m) => wallet.signMessage(m), wallet.address);
+  const privateKey = PRIVATE_KEY;
+  const payload = await client.read(
+    memoryId,
+    async (m) => signPersonalMessage(privateKey, m),
+    addressFromPrivateKey(privateKey),
+  );
   console.log("Decrypted payload:");
   console.log(JSON.stringify(payload, null, 2));
 }
@@ -387,7 +406,8 @@ type SignerTimelineResult = {
  * Returns validAtTime=null if event log querying fails (caller should fall back to current state).
  */
 async function reconstructSignerTimeline(
-  provider: ethers.JsonRpcProvider,
+  ethers: Ethers,
+  provider: JsonRpcProvider,
   registryAddress: string,
   agentIdBytes32: string,
   signerAddr: string,
@@ -463,9 +483,11 @@ async function reconstructSignerTimeline(
  * Requires the contract_tx_hash from the index.
  */
 async function detectCommitPath(
-  provider: ethers.JsonRpcProvider,
+  ethers: Ethers,
+  provider: JsonRpcProvider,
   contractTxHash: string
 ): Promise<CommitPath> {
+  const COMMIT_PATH_TOPICS = commitPathTopics(ethers);
   try {
     const receipt = await provider.getTransactionReceipt(contractTxHash);
     if (!receipt) return "UNKNOWN";
@@ -602,7 +624,6 @@ async function cmdReplayVerify(memoryId: string, expectedSigner?: string, eventI
 
   // ── On-chain checks (Phase 4+5) — create provider/registry once ─────────────
   const agentSignerAddr = rawCommit?.agent_signer;
-  const agentIdBytes32 = rawCommit ? ethers.keccak256(ethers.toUtf8Bytes(rawCommit.agent_id)) : null;
 
   // Determine event timestamp source — used for both signer validity and timeline checks
   let atTimestamp: number;
@@ -618,17 +639,20 @@ async function cmdReplayVerify(memoryId: string, expectedSigner?: string, eventI
     tsSource    = "current time (no timestamp available — uncertainty high)";
   }
 
-  let provider: ethers.JsonRpcProvider | null = null;
-  let registry: ethers.Contract | null = null;
+  let ethers: Ethers | null = null;
+  let provider: JsonRpcProvider | null = null;
+  let registry: Contract | null = null;
   if (EVM_RPC_URL && REGISTRY_ADDRESS) {
+    ethers = await loadEthers();
     provider = new ethers.JsonRpcProvider(EVM_RPC_URL, undefined, { batchMaxCount: 1 });
     registry = new ethers.Contract(REGISTRY_ADDRESS, REGISTRY_VIEW_ABI, provider);
   }
+  const agentIdBytes32 = rawCommit && ethers ? ethers.keccak256(ethers.toUtf8Bytes(rawCommit.agent_id)) : null;
 
   // ── 7. On-chain commit path (Phase TEE+5) ────────────────────────────────
   let onChainCommitPath: CommitPath = "UNKNOWN";
   if (provider && ref.contract_tx_hash) {
-    onChainCommitPath = await timer.time("contract_commit_path_detection", () => detectCommitPath(provider, ref.contract_tx_hash));
+    onChainCommitPath = await timer.time("contract_commit_path_detection", () => detectCommitPath(ethers!, provider, ref.contract_tx_hash));
     switch (onChainCommitPath) {
       case "TEE":
         checks.push(pass(
@@ -662,15 +686,15 @@ async function cmdReplayVerify(memoryId: string, expectedSigner?: string, eventI
   }
 
   // ── 8. On-chain signer timeline (Phase 5 upgrade of Phase 4 check) ────────
-  if (agentSignerAddr && agentIdBytes32) {
-    if (provider && REGISTRY_ADDRESS) {
+  if (agentSignerAddr && rawCommit) {
+    if (provider && REGISTRY_ADDRESS && agentIdBytes32) {
       try {
         const isStrict = await registry!.strictAttestationRequired(agentIdBytes32);
 
         // Phase 5: reconstruct from event history first
         const timeline = await timer.time("signer_timeline_reconstruction", () =>
           reconstructSignerTimeline(
-            provider, REGISTRY_ADDRESS, agentIdBytes32, agentSignerAddr, atTimestamp
+            ethers!, provider, REGISTRY_ADDRESS, agentIdBytes32, agentSignerAddr, atTimestamp
           )
         );
 

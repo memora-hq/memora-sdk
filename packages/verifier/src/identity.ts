@@ -1,6 +1,6 @@
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { Wallet } from "ethers";
+import { addressFromPrivateKey, createRandomPrivateKey } from "@memora-hq/memora-protocol";
 
 export interface LocalIdentity {
   agentId: string;
@@ -36,11 +36,12 @@ export class FileKeyProvider implements LocalKeyProvider {
 export async function getOrCreateIdentity(provider: LocalKeyProvider, label = "local-agent"): Promise<LocalIdentity> {
   const existing = await provider.load();
   if (existing) return existing;
-  const wallet = Wallet.createRandom();
+  const privateKey = createRandomPrivateKey();
+  const address = addressFromPrivateKey(privateKey);
   const identity: LocalIdentity = {
-    agentId: `local:${label}:${wallet.address.slice(2, 10).toLowerCase()}`,
-    address: wallet.address,
-    privateKey: wallet.privateKey,
+    agentId: `local:${label}:${address.slice(2, 10).toLowerCase()}`,
+    address,
+    privateKey,
   };
   await provider.save(identity);
   return identity;

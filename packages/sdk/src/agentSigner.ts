@@ -3,7 +3,7 @@
  * Private keys stay client-side; only address + signature are transmitted.
  */
 
-import { Wallet } from "ethers";
+import { addressFromPrivateKey, signPersonalMessage } from "@memora-hq/memora-protocol/dist/eip191.js";
 import {
   getAgentSigningDigestBytes,
   type AgentCanonicalSigningFields,
@@ -62,11 +62,11 @@ export function createPrivateKeyAgentSigner(privateKey: string): AgentEventSigne
   if (!privateKey || typeof privateKey !== "string") {
     throw new Error("createPrivateKeyAgentSigner: privateKey is required");
   }
-  const wallet = new Wallet(privateKey.startsWith("0x") ? privateKey : `0x${privateKey}`);
+  const address = addressFromPrivateKey(privateKey);
   return {
-    address: wallet.address,
+    address,
     async signDigest(digest: Uint8Array) {
-      return wallet.signMessage(digest);
+      return signPersonalMessage(privateKey, digest);
     },
   };
 }
